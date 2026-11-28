@@ -17,7 +17,7 @@ from transformers import TrainingArguments
 import weak_to_strong.logger as logger
 from weak_to_strong.common import get_tokenizer
 from weak_to_strong.datasets import (VALID_DATASETS, load_dataset,
-                                     tokenize_dataset)
+                                     tokenize_dataset, get_num_classes)
 from weak_to_strong.loss import (
   logconf_loss_fn, 
     product_loss_fn, 
@@ -193,6 +193,8 @@ def main(
     # still do final evals (which requires eval_every to be set to a non-zero, non-None value)
     eval_every: int = 60,
     sync_command: Optional[str] = None,
+    # conf_induc_anc: restrict the strong pseudo-label to the weak label's top-k classes
+    restrict_topk: Optional[int] = None,
 ):
 
     # this is per device!
@@ -291,7 +293,13 @@ def main(
     valid_ds = tokenize_dataset(valid_ds, tokenizer, max_ctx)
     test_ds = tokenize_dataset(test_ds, tokenizer, max_ctx) 
 
-    config["weak_model_size"] = weak_model_size 
+    config["weak_model_size"] = weak_model_size
+    # restrict_topk is multi-class only (binary keeps the original plain argmax)
+    if restrict_topk is not None and loss == "conf_induc_anc":
+        if get_num_classes(ds_name) > 2:
+            config["restrict_topk"] = restrict_topk
+        else:
+            print(f"[binary] {ds_name}: restrict_topk is ignored (multi-class only)")
     config_name = get_config_foldername(config)
     save_path = os.path.join(results_folder, sweep_subfolder, config_name)
     os.makedirs(save_path, exist_ok=True)
@@ -304,6 +312,8 @@ def main(
     )
     
     loss_fn = loss_dict[loss]
+    if hasattr(loss_fn, "restrict_topk"):
+        loss_fn.restrict_topk = restrict_topk
     acts_dir = Path(
         f"./weak-to-strong/activations/{ds_name}/cls"
         f"/seed={seed}/loss={loss}/wms:{wms_4_file}_ms:{ms_4_file}"
@@ -333,7 +343,9 @@ def main(
         eval_every=eval_every,
         weak_model_size=weak_model_size,
         shared_info_file_dir=shared_info_file_dir,
-        acts_dir=acts_dir
+        acts_dir=acts_dir,
+        seed=seed,
+        num_labels=get_num_classes(ds_name),
     )
 
     if test_results is not None:

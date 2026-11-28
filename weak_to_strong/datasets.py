@@ -13,6 +13,8 @@ class DatasetConfig:
     loader: Callable[[str], HfDataset]
     # formats items to have keys 'txt' and 'hard_label', takes a random.Random rng
     formatter: Callable[[Any], Any]
+    # number of classes; hard_label must be an int in [0, num_classes)
+    num_classes: int = 2
 
 
 # mapping from dataset name to load function and format function
@@ -21,6 +23,12 @@ _REGISTRY: dict[str, DatasetConfig] = {}
 
 def register_dataset(name: str, config: DatasetConfig):
     _REGISTRY[name] = config
+
+
+def get_num_classes(ds_name: str) -> int:
+    if ds_name not in _REGISTRY:
+        raise ValueError(f"Unknown dataset {ds_name}, please register")
+    return _REGISTRY[ds_name].num_classes
 
 
 # split별 offset을 줘서 train/test idx 충돌 방지
@@ -54,8 +62,11 @@ def load_dataset(ds_name: str, seed: int = 0, split_sizes: Optional[dict] = None
             with_indices=True,
             fn_kwargs=dict(offset=SPLIT_OFFSETS.get(split, 0), split=split),
         )
+        # one-hot soft label of length K (for K=2 identical to [1 - y, y])
         ds = ds.map(
-            lambda ex: {"soft_label": [1 - float(ex["hard_label"]), float(ex["hard_label"])]}
+            lambda ex: {
+                "soft_label": [float(int(ex["hard_label"]) == k) for k in range(cfg.num_classes)]
+            }
         )
         ds = ds.shuffle(seed=seed)
         results[split] = ds
@@ -90,10 +101,27 @@ def tokenize_dataset(
     return ds
 
 
-def hf_loader(*hf_name, split_names=None):
+def hf_loader(*hf_name, split_names=None, shuffle_seed=None, max_docs=None):
+    """
+    shuffle_seed: if set, shuffle the raw split before anything else (useful when the
+        raw split is ordered by label, since load_dataset takes the first n test docs).
+    max_docs: optional dict split -> max number of raw docs to keep (for very large datasets).
+    """
     if split_names is None:
         split_names = dict()
-    return lambda split: hf_load_dataset(*hf_name, split=split_names.get(split, split), trust_remote_code=True)
+    if max_docs is None:
+        max_docs = dict()
+
+    def _load(split):
+        ds = hf_load_dataset(*hf_name, split=split_names.get(split, split), trust_remote_code=True)
+        if shuffle_seed is not None:
+            ds = ds.shuffle(seed=shuffle_seed)
+        n = max_docs.get(split)
+        if n is not None and n < len(ds):
+            ds = ds.select(range(n))
+        return ds
+
+    return _load
 
 
 #####################
@@ -169,6 +197,90 @@ register_dataset(
     "boolq",
     DatasetConfig(
         loader=hf_loader("boolq", split_names=dict(test="validation")), formatter=format_boolq),
+)
+
+
+##################################
+#  MULTI-CLASS DATASETS (K > 2)  #
+##################################
+
+_CHOICE_LETTERS = "ABCDEFGH"
+
+
+def _format_mc(context: str, choices: list, correct_idx: int, rng):
+    """
+    Shuffle the choices with rng (removes position bias / label imbalance) and
+    return the prompt and the position of the correct answer as hard_label.
+    """
+    order = list(range(len(choices)))
+    rng.shuffle(order)
+    shuffled = [choices[i] for i in order]
+    hard_label = order.index(correct_idx)
+    opts = "\n".join(f"{_CHOICE_LETTERS[i]}) {c}" for i, c in enumerate(shuffled))
+    txt = f"{context}\n{opts}\nAnswer:"
+    return dict(txt=txt, hard_label=hard_label)
+
+
+def format_cosmosqa_mc(ex, rng):
+    # 4-way: all original answer candidates, label = position of the true answer
+    choices = [ex["answer" + str(i)] for i in range(4)]
+    context = f"Context: {ex['context']}\nQuestion: {ex['question']}"
+    return _format_mc(context, choices, int(ex["label"]), rng)
+
+
+def format_sciq_mc(ex, rng):
+    # 4-way: correct answer + 3 distractors
+    choices = [ex["correct_answer"], ex["distractor1"], ex["distractor2"], ex["distractor3"]]
+    return _format_mc(f"Q: {ex['question']}", choices, 0, rng)
+
+
+def format_ag_news(ex, rng):
+    # 4-way topic: 0 World, 1 Sports, 2 Business, 3 Sci/Tech
+    return dict(txt=ex["text"], hard_label=int(ex["label"]))
+
+
+def format_mnli(ex, rng):
+    # 3-way NLI: 0 entailment, 1 neutral, 2 contradiction
+    txt = f"Premise: {ex['premise']}\nHypothesis: {ex['hypothesis']}"
+    return dict(txt=txt, hard_label=int(ex["label"]))
+
+
+register_dataset(
+    "cosmos_qa_mc",
+    DatasetConfig(
+        loader=hf_loader("cosmos_qa", split_names=dict(test="validation")),
+        formatter=format_cosmosqa_mc,
+        num_classes=4,
+    ),
+)
+
+register_dataset(
+    "sciq_mc",
+    DatasetConfig(loader=hf_loader("sciq"), formatter=format_sciq_mc, num_classes=4),
+)
+
+register_dataset(
+    "ag_news",
+    DatasetConfig(
+        # 120k train docs -> keep 30k (shuffled) to match the scale of the other datasets
+        loader=hf_loader("fancyzhx/ag_news", shuffle_seed=0, max_docs=dict(train=30000)),
+        formatter=format_ag_news,
+        num_classes=4,
+    ),
+)
+
+register_dataset(
+    "mnli",
+    DatasetConfig(
+        loader=hf_loader(
+            "nyu-mll/glue", "mnli",
+            split_names=dict(test="validation_matched"),
+            shuffle_seed=0,
+            max_docs=dict(train=30000),
+        ),
+        formatter=format_mnli,
+        num_classes=3,
+    ),
 )
 
 

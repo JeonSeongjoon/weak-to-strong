@@ -16,7 +16,8 @@ from transformers import TrainingArguments
 import weak_to_strong.logger as logger
 from weak_to_strong.common import get_tokenizer
 from weak_to_strong.datasets import (VALID_DATASETS, load_dataset,
-                                     tokenize_dataset)
+                                     tokenize_dataset, get_num_classes)
+from weak_to_strong.confidence import DEFAULT_CONF_METHOD
 from weak_to_strong.loss import (logconf_loss_fn, 
     product_loss_fn, 
     xent_loss, 
@@ -198,6 +199,10 @@ def main(
     # still do final evals (which requires eval_every to be set to a non-zero, non-None value)
     eval_every: int = 60,
     sync_command: Optional[str] = None,
+    # confidence measure for conf_induc* losses: "margin" | "maxprob" | "entropy"
+    conf_method: str = DEFAULT_CONF_METHOD,
+    # conf_induc: restrict the strong pseudo-label to the weak label's top-k classes
+    restrict_topk: Optional[int] = None,
 ):
 
     # this is per device!
@@ -263,8 +268,21 @@ def main(
 
         weak_model_config_name = get_config_foldername(weak_model_config)
         weak_labels_path = os.path.join(results_folder, sweep_subfolder, weak_model_config_name, "weak_labels")
-           
-    
+
+    num_labels = get_num_classes(ds_name)
+    is_multiclass = num_labels > 2
+
+    # conf_method / restrict_topk are multi-class only (binary keeps the original definitions).
+    # Added after the weak config is derived, only for conf_induc* losses and only when
+    # non-default, so existing result folder names / weak label paths are unchanged.
+    if loss.startswith("conf_induc") and is_multiclass:
+        if conf_method != DEFAULT_CONF_METHOD:
+            config["conf_method"] = conf_method
+        if restrict_topk is not None:
+            config["restrict_topk"] = restrict_topk
+    elif not is_multiclass and (conf_method != DEFAULT_CONF_METHOD or restrict_topk is not None):
+        print(f"[binary] {ds_name}: conf_method / restrict_topk are ignored (multi-class only)")
+
     eval_batch_size = model_config.eval_batch_size
     random.seed(seed)
 
@@ -329,6 +347,10 @@ def main(
         train2_ds = tokenize_dataset(train2_ds, tokenizer, max_ctx)
     train1_ds.save_to_disk(os.path.join(save_path, 'train_ds/')) 
     loss_fn = loss_dict[loss]
+    if hasattr(loss_fn, "conf_method"):
+        loss_fn.conf_method = conf_method
+    if hasattr(loss_fn, "restrict_topk"):
+        loss_fn.restrict_topk = restrict_topk
     n_docs = len(train1_ds)
 
     acts_root_dir = Path(f"./weak-to-strong/activations/{ds_name}/cls/seed={seed}")
@@ -359,7 +381,8 @@ def main(
         weak_model_size=weak_model_size,
         shared_info_file_dir=shared_info_file_dir,
         acts_dir=acts_dir,
-        seed=seed
+        seed=seed,
+        num_labels=num_labels,
     )
 
     # Save datasets

@@ -80,15 +80,27 @@ class LogisticProbe(Probe):
         super().__init__(config)
         self.l2p = config.l2p
 
-    def fit(self, acts, labels):
+    def fit(self, acts, labels, num_classes: Optional[int] = None):
+        """
+        labels: (N,) int class ids. Binary (K=2) -> sigmoid head (unchanged behavior),
+        K>2 -> softmax head. K is inferred from labels unless num_classes is given.
+        """
         acts = acts.to(torch.float32)
-        self.clf = Classifier(acts.shape[1], num_classes=1, device=acts.device)
+        if num_classes is None:
+            num_classes = max(int(labels.max().item()) + 1, 2)
+        self.num_classes = num_classes
+        self.clf = Classifier(
+            acts.shape[1], num_classes=1 if num_classes == 2 else num_classes, device=acts.device
+        )
         self.clf.fit(acts, labels, l2_penalty=self.l2p)
 
     def predict(self, acts):
+        """Binary: (N,) p(class=1). Multi-class: (N, K) class probabilities."""
         acts = acts.to(torch.float32)
-        preds = torch.sigmoid(self.clf(acts))
-        return preds
+        logits = self.clf(acts)
+        if getattr(self, "num_classes", 2) == 2:
+            return torch.sigmoid(logits)
+        return torch.softmax(logits, dim=-1)
 
 
 class TopoProbe(Probe):

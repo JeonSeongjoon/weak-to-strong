@@ -10,6 +10,7 @@ from typing import List
 from datacentric.sft import load_activations
 from datacentric.probe import LogisticProbeConfig
 from datacentric.probe import PROBES
+from weak_to_strong.confidence import DEFAULT_CONF_METHOD, compute_confidence
 
 
 def sample_dffidulty_classification(
@@ -22,6 +23,7 @@ def sample_dffidulty_classification(
     train1_ds,
     seed: int,
     loss: str,
+    conf_method: str = DEFAULT_CONF_METHOD,
 ):
     assert shared_acts_dir is not None, "shared activation directory is None"
 
@@ -78,10 +80,15 @@ def sample_dffidulty_classification(
     x_weak = x_weak_w2s[[wt_pos[int(i)] for i in common]]
     x_strong = x_strong_w2s[[st_pos[int(i)] for i in common]]
 
-    p = weak_probe.predict(x_weak).detach().float().cpu().numpy().reshape(-1)
+    p = weak_probe.predict(x_weak).detach().float().cpu().numpy()
 
     # easy & ovlp / hard classification
-    conf = 2 * np.abs(p - 0.5)
+    if p.ndim == 1:
+        # [Binary] original: p = p(class=1), conf = 2|p - 0.5|
+        conf = 2 * np.abs(p - 0.5)
+    else:
+        # [Multi-class] p: (N, K)
+        conf = compute_confidence(p, conf_method)
     sorted_conf = np.sort(conf)
     cp = Binseg(model="l2").fit(sorted_conf.reshape(-1, 1)).predict(n_bkps=1)[0]
     conf_thr = sorted_conf[min(cp, len(sorted_conf) - 1)]

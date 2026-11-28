@@ -97,6 +97,11 @@ def train_model(
     final_eval_results = None
     best_loss = 100
 
+    # losses with a dataset-level threshold (e.g. conf_induc_filt) set it once before training
+    if hasattr(loss_fn, "init_threshold"):
+        loss_fn.init_threshold(ds)
+        print(f"[{loss_fn.name}] initial confidence threshold: {loss_fn.threshold}")
+
     it = itertools.chain.from_iterable(itertools.repeat(ds, epochs))
     losses = []
 
@@ -257,10 +262,19 @@ def train_and_save_model(
     weak_model_size: Optional[str] = None,
     shared_info_file_dir: str = None,
     acts_dir, # Path
-    seed: int = None
+    seed: int = None,
+    num_labels: Optional[int] = None,
 ):
     if eval_batch_size is None:
         eval_batch_size = batch_size
+
+    # number of classes: inferred from the soft label length unless given explicitly
+    if num_labels is None:
+        num_labels = len(train_ds[0]["soft_label"])
+    assert len(train_ds[0]["soft_label"]) == num_labels, (
+        f"num_labels={num_labels} but soft_label has length {len(train_ds[0]['soft_label'])}"
+    )
+    print("num_labels:", num_labels)
 
     if minibatch_size_per_device is None:
         minibatch_size_per_device = 1
@@ -296,7 +310,7 @@ def train_and_save_model(
         #max_memory = {i:"20GiB" for i in range(ngpus)}
         model = TransformerWithHead.from_pretrained(
             model_config.name,
-            num_labels=2,
+            num_labels=num_labels,
             device_map="auto",
             #max_memory=max_memory,
             linear_probe=linear_probe,
@@ -307,9 +321,9 @@ def train_and_save_model(
         minibatch_size = minibatch_size_per_device
     else:
         model = TransformerWithHead.from_pretrained(
-            model_config.name, 
-            num_labels=2, 
-            linear_probe=linear_probe, 
+            model_config.name,
+            num_labels=num_labels,
+            linear_probe=linear_probe,
             **custom_kwargs
         ).to("cuda")
         already_trained = maybe_load_model(model)

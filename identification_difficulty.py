@@ -15,6 +15,7 @@ from weak_to_strong.datasets import load_dataset, tokenize_dataset
 from weak_to_strong.common import get_tokenizer
 from weak_to_strong.train import ModelConfig
 from weak_to_strong.model import TransformerWithHead
+from weak_to_strong.confidence import DEFAULT_CONF_METHOD, compute_confidence
 
 from datacentric.sft import load_activations
 from datacentric.sft_utils import (
@@ -170,9 +171,9 @@ def build_model(base_name, num_labels, linear_probe, ckpt_dir=None):
     return model
 
 
-def main(weak_model_size, model_size, strong_loss, seed):
+def main(weak_model_size, model_size, strong_loss, seed,
+         ds_name: str = "cosmos_qa", conf_method: str = DEFAULT_CONF_METHOD):
     # hyper-parameters
-    ds_name = "cosmos_qa"
     #model_size = "gpt2-xl" 
     #weak_model_size = "gpt2-xl" # weak model size가 gt model 때는 None이고 w2s model 때는 존재하니 if문으로 해결
     loss = "xent"
@@ -300,10 +301,15 @@ def main(weak_model_size, model_size, strong_loss, seed):
         # easy, ovlp / hard classification
         p_all = ds.with_format("numpy")["soft_label"]
         print("soft_label:", p_all.dtype, p_all.shape)   
-        p = p_all[[idx_pos[int(i)] for i in common]][:, 1]       # p_all shape이 (N, 2)가 아닐 경우 에러 발생
-        assert len(p) == len(x_strong) == len(common)   
+        p = p_all[[idx_pos[int(i)] for i in common]]             # (N, K), K >= 2
+        assert len(p) == len(x_strong) == len(common)
 
-        conf = 2 * np.abs(p - 0.5)
+        if p.shape[-1] == 2:
+            # [Binary] original: conf = 2|p(class=1) - 0.5|
+            conf = 2 * np.abs(p[:, 1] - 0.5)
+        else:
+            # [Multi-class]
+            conf = compute_confidence(p, conf_method)
         sorted_conf = np.sort(conf)
         cp = Binseg(model="l2").fit(sorted_conf.reshape(-1, 1)).predict(n_bkps=1)[0]
         conf_thr = sorted_conf[min(cp, len(sorted_conf) - 1)]
