@@ -171,6 +171,9 @@ def format_boolq(ex, rng):
     return dict(txt=txt, hard_label=hard_label)
 
 
+def format_MATH(ex, rng):
+    return dict(txt=None, hard_label=None)
+
 
 register_dataset(
     "amazon_polarity",
@@ -283,6 +286,13 @@ register_dataset(
     ),
 )
 
+
+# placeholder (from CIFL_validation)
+register_dataset(
+    "MATH",
+    DatasetConfig(
+        loader=hf_loader("MATH", split_names=dict(test="validation")), formatter=format_MATH),
+)
 
 VALID_DATASETS: list[str] = list(_REGISTRY.keys())
 

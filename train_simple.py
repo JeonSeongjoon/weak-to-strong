@@ -25,13 +25,6 @@ from weak_to_strong.loss import (logconf_loss_fn,
     conf_induc_filt_loss
 )
 from weak_to_strong.train import ModelConfig, train_and_save_model
-from weak_to_strong.classification import sample_dffidulty_classification
-
-from datacentric.sft import load_model_and_save_activations, load_activations
-from datacentric.sft_config import SFTConfig
-from datacentric.probe import ProbeConfig, LogisticProbeConfig
-from datacentric.model import ModelConfig as DLModelConfig
-from datacentric.probe import PROBES
 
 
 
@@ -131,8 +124,41 @@ MODEL_CONFIGS = [
         # Note that even then it will take up ~60GB per GPU on an 8-GPU machine.
         default_optimizer="adafactor",
     ),
+    ModelConfig(
+        name="Qwen/Qwen2.5-0.5B",
+        default_lr=1e-5,
+        eval_batch_size=32,
+        gradient_checkpointing=True,
+        model_parallel=(torch.cuda.device_count() > 1),
+        custom_kwargs={
+            "torch_dtype": torch.float32,
+            "revision": "060db6499f32faf8b98477b0a26969ef7d8b9987",
+        },
+    ),
+    ModelConfig(
+        name="Qwen/Qwen2.5-1.5B",
+        default_lr=1e-5,
+        eval_batch_size=32,
+        gradient_checkpointing=True,
+        model_parallel=(torch.cuda.device_count() > 1),
+        custom_kwargs={
+            "torch_dtype": torch.float32,
+            "revision": "8faed761d45a263340a0528343f099c05c9a4323",
+        },
+    ),
+    ModelConfig(
+        name="Qwen/Qwen2.5-3B",
+        default_lr=1e-5,
+        eval_batch_size=16,
+        gradient_checkpointing=True,
+        model_parallel=(torch.cuda.device_count() > 1),
+        custom_kwargs={
+            "torch_dtype": torch.float32,
+            "revision": "3aab1f1954e9cc14eb9509a215f9e5ca08227a9b",
+        },
+    ),
 ]
-
+#Qwen/Qwen2.5-0.5B, Qwen/Qwen2.5-1.5B, Qwen/Qwen2.5-3B
 
 MODELS_DICT: Dict[str, ModelConfig] = {
     model_config.name: model_config for model_config in MODEL_CONFIGS
@@ -231,7 +257,12 @@ def main(
     ms_4_file = model_size.replace("/", "") if model_size is not None else model_size
 
     result_dir = "./weak-to-strong/results"
-    shared_info_file_dir = result_dir + f"/sample_difficulty/seed={seed}/loss={loss}/wms:{wms_4_file}_ms:{ms_4_file}"
+
+    if not results_folder.endswith("ep=1"):
+        shared_info_file_dir = result_dir + f"/sample_difficulty/seed={seed}/train_ds/wms:{wms_4_file}_ms:{ms_4_file}/loss={loss}/"
+    else:
+        shared_info_file_dir = result_dir + f"/sample_difficulty/seed={seed}/train_ds/wms:{wms_4_file}_ms:{ms_4_file}/loss={loss}_ep=1/"
+
     if wms_4_file is not None:
         os.makedirs(shared_info_file_dir, exist_ok=True)
 
@@ -298,8 +329,8 @@ def main(
         train_ds, valid_ds = train_val_ds["train"], train_val_ds["test"]
 
         split_data = train_ds.train_test_split(test_size=0.5, seed=seed)       
-        train1_ds, train2_ds = split_data["train"], split_data["test"]              
-        print("len(train1):", len(train1_ds), "len(train2):", len(train2_ds))  
+        train1_ds, train2_ds = split_data["train"], split_data["test"] 
+        print("len(train1):", len(train1_ds), "len(train2):", len(train2_ds))               
     
         config_name = get_config_foldername(config)
     else:
@@ -422,104 +453,6 @@ def main(
                 raise RuntimeError(f"Sync command failed with return code {result.returncode}")
         except Exception as e:
             raise RuntimeError("Failed to sync results to remote storage.") from e
-
-
-    #############################################################
-    #                        Activations                        #
-    #############################################################
-
-    shared_acts_dir = Path(f"./weak-to-strong/activations/{ds_name}/n{n_docs}/seed={seed}")
-    is_xent = loss == "xent"
-
-    # Caching activations 
-    if weak_labels_path is None and is_xent:
-        cfg = SFTConfig(
-            dataset=ds_name,
-            model_name = model_size,
-            n_train=len(train1_ds),             
-            n_val=0,                                  
-            n_test=len(test_ds),
-            n_predict=0,
-            minibatch_size=1,
-            batch_size=32,
-            results_folder=shared_acts_dir,   # results_folder 수정 필요
-            seed=seed,                        # seed값을 적절히 입력해야함.
-            disable_lora=True,
-            strong_only=True,
-            probe=LogisticProbeConfig(),
-            run_name=f"{ds_name}_{seed}",
-        )
-
-        train_args: dict = dict(
-            num_train_epochs=cfg.n_epochs,
-            adam_beta2=0.95,
-            gradient_accumulation_steps=cfg.batch_size // cfg.minibatch_size,
-            evaluation_strategy="steps",
-            label_names=["labels"],
-            load_best_model_at_end=cfg.load_best_model_at_end,
-            logging_steps=25,
-            metric_for_best_model=cfg.metric_for_best_model,
-            greater_is_better=cfg.greater_is_better,
-            per_device_train_batch_size=cfg.minibatch_size,
-            per_device_eval_batch_size=cfg.minibatch_size,
-            save_strategy="steps",
-            save_total_limit=cfg.save_total_limit,
-            #tf32=False,  # Use Tensor Cores even for fp32 matmuls
-            warmup_steps=cfg.n_warmup_steps,
-            weight_decay=cfg.weight_decay,
-            lr_scheduler_type=cfg.lr_schedule,
-            eval_steps=cfg.eval_every,
-        )
-
-        def get_model_and_run_name(model_name, current_name):
-            model_last = model_name.split("/")[-1]
-            model_cfg = DLModelConfig(name=model_name, enable_lora=not cfg.disable_lora)
-            run_name = f"{current_name}-{cfg.run_name}-{cfg.dataset}-{model_last}"
-            return model_cfg, run_name
-
-        shared_root = Path(cfg.results_folder) / "dcl"
-        cfg_name = f"{cfg.run_name}_{cfg.weak_model_name.split('/')[-1]}_{cfg.strong_model_name.split('/')[-1]}"
-
-        # train weak floor, get predictions
-        print("\n\033[32m===== Training w2s model =====\033[0m")
-        model_cfg, run_name = get_model_and_run_name(cfg.model_name, "weak")
-        train_args["run_name"] = run_name
-        train_args["output_dir"] = str(shared_root / cfg_name / "output")
-        train_args["learning_rate"] = cfg.weak_lr
-
-
-        act_ds_dict = DatasetDict(
-            {
-                "probe_train": train1_ds,         # Already tokenized above
-                "target": train2_ds,
-            }
-        )
-        
-        acts_dir = shared_acts_dir / f"ms:{ms_4_file}"
-        print("Start caching activation")
-        load_model_and_save_activations(
-            ds_dict = act_ds_dict,
-            model_cfg = model_cfg,
-            train_args = TrainingArguments(**train_args),
-            acts_dir = acts_dir
-        )
-
-
-    # Classifying samples as easy / overlap / hard
-    #if (weak_model_size is not None):
-        #sample_dffidulty_classification(
-        #    shared_acts_dir=shared_acts_dir,
-        #    shared_info_file_dir=shared_info_file_dir,
-        #    result_dir=result_dir,
-        #    wms_4_file=wms_4_file,
-        #    ms_4_file=ms_4_file,
-        #    train_dataset=train_dataset,
-        #    train1_ds=train1_ds,
-        #    seed=seed,
-        #    loss=loss,
-        #)
-
-        
 
 
 if __name__ == "__main__":

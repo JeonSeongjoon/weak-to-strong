@@ -21,7 +21,8 @@ class TransformerWithHead(PreTrainedModel):
         self.num_labels = config.num_labels
         lm = AutoModelForCausalLM.from_pretrained(name, **kwargs)
         self.lm = lm
-        self.transformer = lm.transformer
+        # gpt2 / Qwen(1): lm.transformer, Qwen2.5 (Qwen2ForCausalLM) etc.: lm.model
+        self.transformer = lm.transformer if hasattr(lm, "transformer") else lm.model
         hidden_size = getattr(config, "n_embd", getattr(config, "hidden_size", None))
         self.score = torch.nn.Linear(hidden_size, self.num_labels, bias=False).to(
             lm.lm_head.weight.dtype
