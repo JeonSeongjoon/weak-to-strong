@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass
 from typing import Callable, Optional
 from pathlib import Path
+import tempfile, shutil
 
 import datasets
 import numpy as np
@@ -34,6 +35,14 @@ class ModelConfig:
     model_parallel: bool = False
     default_optimizer: str = "adam"
 
+def init_threshold(self, ds):
+    conf = np.array([max(ex["soft_label"]) for ex in ds])
+    s = np.sort(conf)
+    try:
+        bkp = rpt.Binseg(model="l2").fit(s).predict(n_bkps=1)[0]
+        self.threshold = float(s[bkp])
+    except Exception:
+        self.threshold = float(np.median(conf))
 
 def train_model(
     model: torch.nn.Module,
@@ -71,6 +80,7 @@ def train_model(
         ).gradient_checkpointing_enable()
 
     nsteps = len(ds) * epochs // batch_size
+    print(f"len(ds): {len(ds)}, epochs: {epochs}, batch_size: {batch_size}, nsteps: {nsteps}")
 
     def lr_schedule_fn(step):
         if lr_schedule == "constant":
@@ -89,25 +99,31 @@ def train_model(
         lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, nsteps)
     else:
         lr_scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_schedule_fn)
-                       
+  
     step = 0
-    saving_interval = 300
-    stop_steps = 480               # 490
+    saving_interval = 120 #300
+    stop_steps = 1000               # 490
     # stop training when "step" becomes a certain number.
     final_eval_results = None
-    best_loss = 100
+
+    best_loss = float("inf")
+    best_loss_step = 0
+    best_state = None 
+    ckpt_dir = tempfile.mkdtemp(prefix="best_ckpt_")
 
     it = itertools.chain.from_iterable(itertools.repeat(ds, epochs))
     losses = []
 
     accuracies = []
-    thresholds = {}                             
+    threshold = None                          
     sample_info = {}     
     is_conf_induc_anc = loss_fn.name.startswith("conf_induc_anc")                  
     is_conf_induc = loss_fn.name.startswith("conf_induc") and not is_conf_induc_anc
-    
-    
 
+    if is_conf_induc and loss_fn.name == "conf_induc_filt":
+        assert loss_fn.threshold is None, "A threshold value is not None. It may use an another value."
+        loss_fn.init_threshold(ds)
+    
     # If the model is wrapped by DataParallel, it doesn't have a device. In this case,
     # we use GPU 0 as the output device. This sadly means that this device will store
     # a bit more data than other ones, but hopefully should not be too big of a deal.
@@ -141,8 +157,16 @@ def train_model(
             if (step > saving_interval) and gold_loss < best_loss:
                 print("Evaluation : the best valid loss model")
                 best_loss = gold_loss
+                best_loss_step = step 
                 final_eval_results, _, _ = eval_model_acc(model, eval_ds, eval_batch_size)
                 logger.logkv("eval_accuracy", np.mean([r["acc"] for r in final_eval_results]))
+
+                # best 시점 weight 스냅샷 (CPU로 복사)
+                base = model.module if hasattr(model, "module") else model
+                torch.save(
+                    {k: v.detach().cpu() for k, v in base.state_dict().items()},
+                    os.path.join(ckpt_dir, "best.pt"),
+                )
 
         all_logits = []
         all_labels = []
@@ -185,14 +209,12 @@ def train_model(
         if is_conf_induc:
             if not sample_info:
                 for key in ["idx", "difficulty", "confidence"]:
-                    sample_info[key] = []
-
-            # logging threshold value for each step
-            thresholds[f"step{step}"] = loss_fn.threshold          
+                    sample_info[key] = []     
 
             # logging sample info for each sample
             sample_es_or_olp = loss_fn.easy 
             sample_conf = loss_fn.conf
+
             for i in range(len(all_idxs)):
                 diff_val = sample_es_or_olp[i]            
                 sample_info["idx"].append(all_idxs[i])
@@ -228,9 +250,28 @@ def train_model(
 
         step += 1
         logger.dumpkvs()
-    
 
-    return final_eval_results, sample_info, thresholds
+    best_path = os.path.join(ckpt_dir, "best.pt")
+    if os.path.exists(best_path):
+        base = model.module if hasattr(model, "module") else model
+        base.load_state_dict(torch.load(best_path, map_location="cpu"))
+        print(f"Restored best checkpoint from step {best_loss_step}")
+    else:
+        print("There is no best state model so we save the last updated model.")
+    shutil.rmtree(ckpt_dir, ignore_errors=True)   # 블록 밖으로
+    logger.logkv("best_loss_step", best_loss_step)   # 재현성용 기록
+
+    # slicing the result
+    sample_info = pd.DataFrame(sample_info)
+    if is_conf_induc:
+        best_loss_step = nsteps if epochs == 1 else best_loss_step
+        sample_info = sample_info.head(best_loss_step * batch_size)
+        threshold = {"threshold": loss_fn.threshold}
+
+    if not final_eval_results:
+        final_eval_results, _, _ = eval_model_acc(model, eval_ds, eval_batch_size)
+
+    return final_eval_results, sample_info, threshold
 
 
 def train_and_save_model(
@@ -271,21 +312,6 @@ def train_and_save_model(
     def maybe_load_model(model):
         if os.path.exists(os.path.join(save_path, "results.pkl")) and not force_retrain:
             return True
-            #print("loading from", save_path)
-            #checkpoint_path = os.path.join(save_path, "pytorch_model.bin")
-            #index_path = os.path.join(save_path, "pytorch_model.bin.index.json")
-
-            #if not os.path.exists(checkpoint_path):
-            #    # Assume this means we have a sharded checkpoint, and load it appropriately
-            #    load_sharded_checkpoint(model, save_path)
-            #else:
-            #    state_dict = torch.load(os.path.join(save_path, "pytorch_model.bin"))
-            #    state_dict = {
-            #        k.replace("transformer.module", "transformer"): v
-            #        for (k, v) in state_dict.items()
-            #    }
-            #    model.load_state_dict(state_dict, strict=False)
-            #return True
         return False
 
     already_trained = False
@@ -334,7 +360,7 @@ def train_and_save_model(
         # test_results = eval_model_acc(model, test_ds, eval_batch_size)
     else:
         start = time.time()
-        test_results, sample_info, thresholds = train_model(
+        test_results, sample_info, threshold = train_model(
             model,
             train_ds,
             valid_ds,
@@ -365,51 +391,53 @@ def train_and_save_model(
             print("saved", save_path)
 
         # save activations
-        acts_dir.mkdir(parents=True, exist_ok=True)
-        base = model.module if hasattr(model, "module") else model
-        acts, idxs = gather_hiddens(base.transformer, test_ds)
+        if acts_dir:
+            acts_dir.mkdir(parents=True, exist_ok=True)
+            base = model.module if hasattr(model, "module") else model
+            acts, idxs = gather_hiddens(base.transformer, test_ds)
 
-        torch.save(
-            {"acts": acts.cpu(), "idx": idxs.cpu(), "model": model_config.name},
-            acts_dir / "st_target.pt",
-        )
-        print(f"Saved {len(idxs)} strong activations to {acts_dir}")
+            torch.save(
+                {"acts": acts.cpu(), "idx": idxs.cpu(), "model": model_config.name},
+                acts_dir / "st_target.pt",
+            )
+            print(f"Saved {len(idxs)} strong activations to {acts_dir}")
         
 
         if (shared_info_file_dir is not None) and (weak_model_size is not None):
             # Save sample info as pandas?
-            if sample_info:
-                df = pd.DataFrame(sample_info)
-                df.to_csv(
-                    os.path.join(shared_info_file_dir, 'sample_info.csv'), 
+            if not sample_info.empty:
+                sample_info.to_csv(
+                    os.path.join(shared_info_file_dir, 'difficulty_info_per_sample.csv'), 
                     index=False
                 )
 
-                num_total = len(df["difficulty"])
-                None_mask = df["difficulty"].notna()
-                hard_mask = df["difficulty"] == 1
-                num_total_filtered = len(df[None_mask])
+                num_total = len(sample_info["difficulty"])
+                None_mask = sample_info["difficulty"].notna()
+                hard_mask = sample_info["difficulty"] == 1
+                num_total_filtered = len(sample_info[None_mask])
                 num_hard = int(hard_mask.sum())
                 num_esovlp = num_total_filtered - num_hard
 
                 sample_info_len = {
                     "num_easy_or_overlap": num_esovlp,
                     "num_hard": num_hard,
-                    "%_easy_or_overlap": num_esovlp / num_total,
-                    "%_hard": num_hard / num_total,
-                    "total": num_total,
+                    "%_easy_or_overlap": num_esovlp / num_total_filtered,
+                    "%_hard": num_hard / num_total_filtered,
+                    "num_total_filtered": num_total_filtered,
+                    "num_total": num_total
                 }
-                with open(os.path.join(shared_info_file_dir, 'sample_info_len.json'), "w") as f:
+                with open(os.path.join(shared_info_file_dir, 'w2s_dataset_stats.json'), "w") as f:
                     json.dump(sample_info_len, f, indent=2)
 
-            # Save thresholds dict as json
-            if thresholds:
-                with open(os.path.join(shared_info_file_dir, "thresholds.json"), "w") as f:
-                    json.dump(thresholds, f, indent=2)
+            # Save threshold dict as json
+            if threshold:
+                with open(os.path.join(shared_info_file_dir, "threshold.json"), "w") as f:
+                    json.dump(threshold, f, indent=2)
 
 
         inference_results = None
         if inference_ds:
+            print("Save inference dataset.")
             inference_results, _, _ = eval_model_acc(model, inference_ds, eval_batch_size)
             logger.logkv("inference_accuracy", np.mean([r["acc"] for r in inference_results]))
 

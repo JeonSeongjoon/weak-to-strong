@@ -128,7 +128,7 @@ class logconf_loss_fn(LossFnBase):
 class conf_induc_loss(LossFnBase):
     def __init__(
         self,
-        warmup_frac: float = 0.2,
+        warmup_frac: float = 0.1,
         update_every: int = 50,
         ema_alpha: float = 0.9,
     ):
@@ -202,17 +202,9 @@ class conf_induc_loss(LossFnBase):
 
 
 class conf_induc_filt_loss(LossFnBase):
-    def __init__(
-        self,
-        warmup_frac: float = 0.1,
-        update_every: int = 50,
-        ema_alpha: float = 0.9,
-    ):
+    def __init__(self):
         self.name = "conf_induc_filt"
-        self.warmup_frac = warmup_frac
-        self.update_every = update_every
-        self.ema_alpha = ema_alpha
-        self.threshold = None     # EMA-smoothed threshold (실제 사용)
+        self.threshold = None     
         self._step_count = 0
         self._conf_buffer = []
         self.easy = None
@@ -221,136 +213,34 @@ class conf_induc_filt_loss(LossFnBase):
     def __call__(self, 
             logits: torch.Tensor, 
             labels: torch.Tensor, 
-            step_frac,
+            step_frac: int,
             diff: torch.Tensor = None
         ):
 
         logits = logits.float()
         labels = labels.float()
         conf = labels.max(dim=-1).values
-
-        if step_frac < self.warmup_frac:
-            self.easy = [None] * len(labels)
-            self.conf = conf
-            return torch.nn.functional.cross_entropy(logits, labels, reduction='none').mean()
-
-        # 매 step confidence buffer에 누적
-        self._conf_buffer.append(conf.detach().cpu().numpy())
-        self._step_count += 1
-
-        # update 주기마다: 누적 데이터로 binseg → EMA로 smoothing 
-        if self._step_count % self.update_every == 0:
-            all_conf = np.concatenate(self._conf_buffer)
-            sorted_scores = np.sort(all_conf)
-            try:
-                algo = rpt.Binseg(model="l2").fit(sorted_scores)
-                breakpoint_idx = algo.predict(n_bkps=1)[0]
-                threshold_now = float(sorted_scores[breakpoint_idx])
-            except Exception:
-                threshold_now = float(np.median(all_conf))
-
-            # EMA 갱신
-            if self.threshold is None:
-                self.threshold = threshold_now      # 첫 갱신은 그대로
-            else:
-                self.threshold = (
-                    self.ema_alpha * self.threshold + (1 - self.ema_alpha) * threshold_now
-                )
-
-            self._conf_buffer = []   # buffer 비우기
-
+     
         # 첫 update 전이면 weak label만 사용
-        if self.threshold is None:
-            return torch.nn.functional.cross_entropy(logits, labels, reduction='none').mean()
-
-        keep = (conf < self.threshold).float()    # easy=0, hard=1
-        self.easy = keep.unsqueeze(-1)
+        is_hard = (conf < self.threshold).float()    # easy=0, hard=1
+        self.easy = is_hard.unsqueeze(-1)
         self.conf = conf
 
-        mask = keep == 0                          # easy 샘플만 선택
-
+        mask = is_hard == 0                          # easy 샘플만 선택
         if mask.sum() == 0:
             return logits.sum() * 0.0
-
-        loss = torch.nn.functional.cross_entropy(
-            logits[mask], labels[mask], reduction='none'
-        )
-
-        return loss.mean()
-
-
-
-class conf_induc_anc_loss(LossFnBase):
-
-    def __init__(
-        self,
-        warmup_frac: float = 0.1,
-    ):
-        self.name = "conf_induc_anc"
-        self.warmup_frac = warmup_frac  
-
-    def __call__(self, 
-            logits: torch.Tensor, 
-            labels: torch.Tensor, 
-            step_frac,
-            diff: torch.Tensor = None,
-        ):
-        if diff is None:
-            raise ValueError("diff should be not None")
-
-        logits = logits.float()
-        labels = labels.float()
-
-        if step_frac < self.warmup_frac:
-            return torch.nn.functional.cross_entropy(logits, labels, reduction='none').mean()
-
-        coef = diff.float().unsqueeze(-1)
-
-        # coef error protection
-        if torch.any((coef < 0) | (coef > 1)):
-            raise ValueError(f"diff must be in [0, 1], got range [{coef.min().item()}, {coef.max().item()}]")
         
-        strong_preds = torch.nn.functional.one_hot(
-                    logits.argmax(dim=-1), num_classes=logits.size(-1)
-        ).float().detach()
-        target =  (1.0 - coef) * labels + coef * strong_preds
-        loss = torch.nn.functional.cross_entropy(logits, target, reduction='none')
-
+        loss = torch.nn.functional.cross_entropy(logits[mask], labels[mask], reduction='none')
         return loss.mean()
 
+    def init_threshold(self, ds):
+        conf = np.array([max(ex["soft_label"]) for ex in ds])
+        s = np.sort(conf)
+        try:
+            bkp = rpt.Binseg(model="l2").fit(s).predict(n_bkps=1)[0]
+            self.threshold = float(s[bkp])
+        except Exception:
+            self.threshold = float(np.median(conf))
 
-class conf_induc_anc_filt_loss(LossFnBase):
 
-    def __init__(self, warmup_frac: float = 0.1):
-        self.name = "conf_induc_anc_filt"
-        self.warmup_frac = warmup_frac
-
-    def __call__(self,
-            logits: torch.Tensor,
-            labels: torch.Tensor,
-            step_frac,
-            diff: torch.Tensor = None,
-        ):
-        if diff is None:
-            raise ValueError("diff should be not None")
-
-        logits = logits.float()
-        labels = labels.float()
-
-        if step_frac < self.warmup_frac:
-            return torch.nn.functional.cross_entropy(logits, labels, reduction='none').mean()
-
-        coef = diff.float()          
-
-        # coef error protection
-        if torch.any((coef < 0) | (coef > 1)):
-            raise ValueError(f"diff must be in [0, 1], got range [{coef.min().item()}, {coef.max().item()}]")
-
-        w = 1.0 - coef               
-
-        if w.sum() == 0:             
-            return logits.sum() * 0.0
-
-        loss = torch.nn.functional.cross_entropy(logits, labels, reduction='none')
-
-        return (w * loss).sum() / w.sum()
+    
