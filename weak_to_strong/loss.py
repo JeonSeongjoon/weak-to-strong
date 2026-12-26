@@ -192,8 +192,7 @@ class conf_induc_loss(LossFnBase):
     Binary (K=2): original behavior (conf = max prob, plain strong argmax).
     Multi-class (K>2) only:
       conf_method: "margin" | "maxprob" | "entropy" (see weak_to_strong/confidence.py)
-      restrict_topk: relabel hard samples with the strong argmax restricted to
-          the weak label's top-k classes.
+      restrict_topk: relabel hard samples with the strong argmax restricted to the weak label's top-k classes.
     """
     def __init__(
         self,
@@ -305,78 +304,3 @@ class conf_induc_filt_loss(LossFnBase):
         self.threshold = binseg_threshold(conf)
 
 
-
-class conf_induc_anc_loss(LossFnBase):
-
-    def __init__(
-        self,
-        warmup_frac: float = 0.1,
-        restrict_topk: int = None,
-    ):
-        self.name = "conf_induc_anc"
-        self.warmup_frac = warmup_frac
-        self.restrict_topk = restrict_topk
-
-    def __call__(self,
-            logits: torch.Tensor,
-            labels: torch.Tensor,
-            step_frac,
-            diff: torch.Tensor = None,
-        ):
-        if diff is None:
-            raise ValueError("diff should be not None")
-
-        logits = logits.float()
-        labels = labels.float()
-
-        if step_frac < self.warmup_frac:
-            return torch.nn.functional.cross_entropy(logits, labels, reduction='none').mean()
-
-        coef = diff.float().unsqueeze(-1)
-
-        # coef error protection
-        if torch.any((coef < 0) | (coef > 1)):
-            raise ValueError(f"diff must be in [0, 1], got range [{coef.min().item()}, {coef.max().item()}]")
-
-        strong_preds = strong_pseudo_label(logits, labels, self.restrict_topk)
-        target =  (1.0 - coef) * labels + coef * strong_preds
-        loss = torch.nn.functional.cross_entropy(logits, target, reduction='none')
-
-        return loss.mean()
-
-
-class conf_induc_anc_filt_loss(LossFnBase):
-
-    def __init__(self, warmup_frac: float = 0.1):
-        self.name = "conf_induc_anc_filt"
-        self.warmup_frac = warmup_frac
-
-    def __call__(self,
-            logits: torch.Tensor,
-            labels: torch.Tensor,
-            step_frac,
-            diff: torch.Tensor = None,
-        ):
-        if diff is None:
-            raise ValueError("diff should be not None")
-
-        logits = logits.float()
-        labels = labels.float()
-
-        if step_frac < self.warmup_frac:
-            return torch.nn.functional.cross_entropy(logits, labels, reduction='none').mean()
-
-        coef = diff.float()
-
-        # coef error protection
-        if torch.any((coef < 0) | (coef > 1)):
-            raise ValueError(f"diff must be in [0, 1], got range [{coef.min().item()}, {coef.max().item()}]")
-
-        w = 1.0 - coef
-
-        if w.sum() == 0:
-            return logits.sum() * 0.0
-
-        loss = torch.nn.functional.cross_entropy(logits, labels, reduction='none')
-
-        return (w * loss).sum() / w.sum()

@@ -317,8 +317,8 @@ def main(
     eval_batch_size = model_config.eval_batch_size
     random.seed(seed)
 
-    # Load dataset                                                                                               # 다음과 같이 수정 필요
-    dataset = load_dataset(ds_name, seed=seed, split_sizes=dict(train=n_docs, test=n_test_docs))  # train=n_docs+n_valid_docs
+    # Load dataset                                                                                              
+    dataset = load_dataset(ds_name, seed=seed, split_sizes=dict(train=n_docs, test=n_test_docs))  
 
     # Split the training dataset in half
     train_dataset, test_ds = dataset["train"], dataset["test"]                 
@@ -374,9 +374,11 @@ def main(
     train1_ds = tokenize_dataset(train1_ds, tokenizer, max_ctx)
     valid_ds = tokenize_dataset(valid_ds, tokenizer, max_ctx)
     test_ds = tokenize_dataset(test_ds, tokenizer, max_ctx)
+    
     if train2_ds:
         train2_ds = tokenize_dataset(train2_ds, tokenizer, max_ctx)
     train1_ds.save_to_disk(os.path.join(save_path, 'train_ds/')) 
+
     loss_fn = loss_dict[loss]
     if hasattr(loss_fn, "conf_method"):
         loss_fn.conf_method = conf_method

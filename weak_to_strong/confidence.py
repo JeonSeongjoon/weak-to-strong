@@ -1,3 +1,10 @@
+
+import math
+
+import numpy as np
+import torch
+import ruptures as rpt
+
 """
 Confidence measures for (weak) soft labels in the MULTI-CLASS (K>2) setting,
 used by loss functions and difficulty classification.
@@ -13,12 +20,7 @@ All measures are in [0, 1] (higher = more confident).
 
 (For reference: at K=2, "margin" == 2|p - 0.5|.)
 """
-import math
 
-import numpy as np
-import torch
-
-CONF_METHODS = ("margin", "maxprob", "entropy")
 DEFAULT_CONF_METHOD = "margin"
 
 
@@ -53,8 +55,6 @@ def compute_confidence(probs, method: str = DEFAULT_CONF_METHOD):
 
 def binseg_threshold(scores) -> float:
     """Change-point (Binseg, l2, 1 breakpoint) threshold on sorted scores. Falls back to median."""
-    import ruptures as rpt
-
     s = np.sort(np.asarray(scores, dtype=np.float64))
     try:
         bkp = rpt.Binseg(model="l2").fit(s.reshape(-1, 1)).predict(n_bkps=1)[0]
